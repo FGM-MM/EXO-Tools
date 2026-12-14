@@ -16,6 +16,13 @@ updates:
     schedule:
       interval: weekly
     open-pull-requests-limit: 5
+    ignore:
+      # node:25+ slim images are based on Debian trixie (libicu76, libssl3t64).
+      # The pinned PowerShell 7.4.6 .deb only supports libicu <= 74, so the
+      # image build breaks. Stay on node:24 (bookworm, LTS) until PowerShell
+      # is upgraded to a release that supports trixie.
+      - dependency-name: node
+        versions: [">=25"]
     groups:
       docker-minor-patch:
         update-types:
