@@ -53,7 +53,7 @@ Two Azure AD app registrations are required:
 
 ## Prerequisites
 
-- Node.js 20+ (for local dev or Azure App Service)  
+- Node.js 22+ (for local dev or Azure App Service)  
   *or* Docker (for containerised deployment)
 - PowerShell Core 7+ (`pwsh`) with the `ExchangeOnlineManagement` module ≥ 3.0.0
 - Two Azure AD app registrations (see below)
@@ -298,7 +298,7 @@ curl -X PUT \
 ### Option C – Local Development
 
 ```bash
-# Requires Node.js 20+ and PowerShell Core (pwsh) on PATH
+# Requires Node.js 22+ and PowerShell Core (pwsh) on PATH
 
 npm install
 
