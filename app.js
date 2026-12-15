@@ -14,8 +14,7 @@ const crypto = require("crypto");
 const express = require("express");
 const session = require("express-session");
 const FileStore = require("session-file-store")(session);
-const rateLimit = require("express-rate-limit");
-const { ipKeyGenerator } = rateLimit;
+const { rateLimit, ipKeyGenerator } = require("express-rate-limit");
 const msal = require("@azure/msal-node");
 const axios = require("axios");
 
