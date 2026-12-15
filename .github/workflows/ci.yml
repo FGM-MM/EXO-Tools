@@ -20,7 +20,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        node-version: [18, 20, 22, 24]
+        node-version: [22, 24]
     env:
       NODE_ENV: test
       SESSION_FILE_DIR: /tmp/exo-session
