@@ -1119,8 +1119,26 @@ function startServer() {
   });
 }
 
+/**
+ * Stop cleanly on SIGTERM (Docker, Nomad, App Service). In a container Node runs as PID 1,
+ * where the signal does nothing without a handler, so every stop would wait for the kill
+ * timeout. Running checks are stopped too: their results exist only in this process.
+ */
+function stopOnSignal(server) {
+  for (const signal of ["SIGTERM", "SIGINT"]) {
+    process.once(signal, () => {
+      logger.info(`${signal} received, shutting down`);
+      for (const job of jobs.values()) {
+        if (job.status === "pending") job.child.kill();
+      }
+      server.close(() => process.exit(0));
+      setTimeout(() => process.exit(0), 5000).unref(); // connections that stay open
+    });
+  }
+}
+
 if (require.main === module) {
-  startServer();
+  stopOnSignal(startServer());
 }
 
 module.exports = app;

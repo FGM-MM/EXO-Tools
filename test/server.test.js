@@ -9,7 +9,8 @@ const os = require("node:os");
 const path = require("node:path");
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const { spawnSync } = require("node:child_process");
+const { once } = require("node:events");
+const { spawn, spawnSync } = require("node:child_process");
 
 // app.js and config.js read the environment when they are loaded, so set it first.
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "exo-test-"));
@@ -728,4 +729,44 @@ test("the app applies the cookie and proxy settings", () => {
   const misconfigured = login(https, {});
   assert.equal(misconfigured.cookie, "");
   assert.match(misconfigured.log, /X-Forwarded-Proto/);
+});
+
+test("SIGTERM stops running checks and exits cleanly", async (t) => {
+  // app.js as the main program in its own process, with sign-in stubbed by a preloaded file.
+  const stub = path.join(tmp, "stub.js");
+  fs.writeFileSync(stub, `
+    require(${JSON.stringify(require.resolve("@azure/msal-node"))}).ConfidentialClientApplication = class {
+      async getAuthCodeUrl({ state }) { return "https://login.example/authorize?state=" + state; }
+      async acquireTokenByCode() { return { accessToken: "a", account: { localAccountId: "u", username: "u@contoso.com" } }; }
+      getTokenCache() { return { getAllAccounts: async () => [{ localAccountId: "u" }], serialize: () => "{}" }; }
+    };`);
+  const probe = http.createServer().listen(0, "127.0.0.1");
+  await once(probe, "listening");
+  const { port } = probe.address();
+  await new Promise((resolve) => probe.close(resolve));
+
+  const call = path.join(tmp, "stop-call.json");
+  const server = spawn(process.execPath, ["-r", stub, path.join(__dirname, "..", "app.js")], {
+    env: {
+      ...process.env, PORT: String(port), ACCESS_GROUP_ID: "", FAKE_CALL: call,
+      FAKE_WAIT: path.join(tmp, "never"), SESSION_FILE_DIR: path.join(tmp, "sessions3"),
+    },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  t.after(() => server.kill("SIGKILL"));
+  let log = "";
+  for (const stream of [server.stdout, server.stderr]) stream.on("data", (data) => (log += data));
+  await eventually(() => log.includes("listening on"));
+
+  const client = request.agent(`http://127.0.0.1:${port}`);
+  const state = await openLogin(client);
+  await client.get("/callback").query({ code: "code", state }).expect(302);
+  await check(client).expect(202);
+  const pid = await eventually(() => JSON.parse(fs.readFileSync(call, "utf8")).pid);
+
+  const exited = once(server, "exit");
+  server.kill("SIGTERM");
+  // Exit code 0 means that the handler ran: without it, the signal ends the process.
+  assert.deepEqual(await exited, [0, null]);
+  await eventually(() => assert.throws(() => process.kill(pid, 0), { code: "ESRCH" }) ?? true);
 });
