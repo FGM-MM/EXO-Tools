@@ -53,7 +53,13 @@ RUN echo "${POWERSHELL_DEB_SHA256}  /tmp/powershell.deb" | sha256sum -c - \
 WORKDIR /app
 
 COPY package.json package-lock.json ./
-RUN npm ci --omit=dev
+# The app runs without a package manager. Removing them also removes their vulnerabilities,
+# which cannot be fixed here and would fail the scan in release.yml.
+RUN npm ci --omit=dev \
+    && npm cache clean --force \
+    && rm -rf /usr/local/lib/node_modules /opt/yarn-* \
+        /usr/local/bin/npm /usr/local/bin/npx /usr/local/bin/corepack \
+        /usr/local/bin/yarn /usr/local/bin/yarnpkg
 
 COPY . .
 

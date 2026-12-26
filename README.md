@@ -11,7 +11,7 @@ A lightweight web application for Microsoft 365 administrators to quickly see **
 >
 > **Responsible / confidential reporting of security vulnerabilities is welcome.**
 > Please report any discovered vulnerabilities privately — do **not** open a public issue.
-> You can use [GitHub's private vulnerability reporting](https://github.com/toowoxx/EXO-Tools/security/advisories/new) to submit a report confidentially.
+> You can use [GitHub's private vulnerability reporting](https://github.com/FGM-MM/EXO-Tools/security/advisories/new) to submit a report confidentially.
 
 ---
 
@@ -205,11 +205,12 @@ expected build is running after deployment.
     image.
 - **`.github/workflows/release.yml`**
   - triggers on published releases and `v*` tags,
-  - publishes `ghcr.io/toowoxx/exo-tools` from the tag-push path so an
+  - publishes `ghcr.io/fgm-mm/exo-tools` from the tag-push path so an
     existing tag does not get pushed twice when a GitHub release is later
     published from it,
   - tags the image with the release tag, commit SHA, and `latest`,
-  - fails on HIGH/CRITICAL Trivy findings,
+  - scans the image before publishing it and fails on HIGH/CRITICAL Trivy findings
+    (accepted ones are listed with an expiry date in `.trivyignore.yaml`),
   - runs a post-deploy smoke check against the `production` environment for tag
     pushes and published releases, and
     fails if the live `/health` payload is unhealthy or reports the wrong
@@ -233,7 +234,7 @@ workflows exist before production smoke testing is wired up.
 
 ### Container image
 
-- GHCR image: `ghcr.io/toowoxx/exo-tools`
+- GHCR image: `ghcr.io/fgm-mm/exo-tools`
 
 ### Option A – Docker (recommended for Azure Container Apps / self-hosted)
 
@@ -363,7 +364,7 @@ Increase `PS_TIMEOUT` (default 600 s) if you see timeouts.
 - Sessions are signed (HMAC) and marked `HttpOnly` + `SameSite=Lax`, and HTTPS-only when `REDIRECT_URI` starts with `https://`.
 - Restrict app access to authorised administrators via `ACCESS_GROUP_ID`. If it is empty, **every user in the tenant** can use the app.
 - Group membership is re-checked while a session is in use, so removing someone from the group takes effect within 5 minutes.
-- If you run the container behind a reverse proxy, the proxy must send `X-Forwarded-Proto: https` (nginx: `proxy_set_header X-Forwarded-Proto $scheme;`) and `X-Forwarded-For`. Do not expose port 5000 to clients directly.
+- If you run the container behind a reverse proxy, the proxy must send `X-Forwarded-Proto: https` (nginx: `proxy_set_header X-Forwarded-Proto $scheme;`) and `X-Forwarded-For`. Traefik sends both by default. Do not expose port 5000 to clients directly.
 - `.dockerignore` keeps `.env` and `certs/` out of the image. Images built locally before it was added contain both: do not share them, and replace the credentials if you already did.
 
 ---
