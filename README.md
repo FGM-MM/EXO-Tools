@@ -20,13 +20,18 @@ A lightweight web application for Microsoft 365 administrators to quickly see **
 | Feature | Details |
 |---|---|
 | **People Picker** | Autocomplete user search via Microsoft Graph API |
-| **Full Access** | Finds every mailbox the user can open and manage |
-| **Send As** | Finds every mailbox the user can send email as |
-| **Send on Behalf** | Finds every mailbox the user can send on behalf of |
+| **Full Access** | Finds mailboxes the user can open and manage |
+| **Send As** | Finds mailboxes the user can send email as |
+| **Send on Behalf** | Finds mailboxes the user can send on behalf of |
 | **M365 Login** | Azure AD authentication; access restricted to a configurable Entra ID group |
 | **Filter & Search** | Filter results by permission type or mailbox name |
 | **Export CSV** | One-click export of all results |
 | **Azure-ready** | Runs on Azure App Service (free tier) or in Docker |
+
+> [!IMPORTANT]
+> Only access granted **directly** to the user is reported. Access the user has through
+> membership of a group is not resolved. If some lookups fail, the results are shown with
+> a warning that they are incomplete.
 
 ---
 
@@ -55,7 +60,7 @@ Two Azure AD app registrations are required:
 
 - Node.js 22+ (for local dev or Azure App Service)  
   *or* Docker (for containerised deployment)
-- PowerShell Core 7+ (`pwsh`) with the `ExchangeOnlineManagement` module ≥ 3.0.0
+- PowerShell 7.6+ (`pwsh`) with the `ExchangeOnlineManagement` module ≥ 3.10.1
 - Two Azure AD app registrations (see below)
 - An EXO certificate (PFX) for the Exchange Online app registration
 
@@ -150,6 +155,10 @@ cp .env.example .env
 | `EXO_ORGANIZATION` | `yourtenant.onmicrosoft.com` |
 | `PWSH_PATH` | Path to `pwsh` executable (default: `pwsh`) |
 | `PS_TIMEOUT` | Seconds before the PS script times out (default: `600`) |
+| `MAX_CONCURRENT_JOBS` | Permission checks that may run at the same time (default: `4`) |
+| `MAX_JOBS_PER_USER` | Checks one user may run at the same time (default: `2`) |
+| `SESSION_COOKIE_SECURE` | `true`/`false`; default: `true` when `REDIRECT_URI` starts with `https://` |
+| `TRUST_PROXY_HOPS` | Reverse proxies in front of the app; default: `1` when `REDIRECT_URI` starts with `https://`, otherwise `0` |
 
 ---
 
@@ -161,9 +170,12 @@ cp .env.example .env
 npm test
 ```
 
-The test suite is a lightweight smoke/regression check for core app behavior so
-dependency updates can be validated without live Azure, Graph, or PowerShell
-calls.
+The tests run without live Azure, Graph or Exchange calls:
+
+- `app.test.js`, `server.test.js`: sign-in, access control, search and permission jobs
+- `frontend.test.js`: the browser code, in jsdom
+- `powershell.test.js`: the real PowerShell script against a stub of the Exchange module
+  (`test/stubs`). Skipped when `pwsh` 7.6+ is not available; CI runs it in the Docker image.
 
 The `/health` endpoint returns:
 
@@ -208,7 +220,7 @@ expected build is running after deployment.
     `status: ok`.
 
 `startup.sh` is still the Azure App Service bootstrap path, but the Docker image
-installs PowerShell Core and `ExchangeOnlineManagement` during the image build.
+installs PowerShell and `ExchangeOnlineManagement` during the image build.
 The CI smoke test therefore verifies those runtime prerequisites directly inside
 the container instead of running `startup.sh`.
 
@@ -274,6 +286,7 @@ az webapp config appsettings set \
         CLIENT_SECRET="..." \
         TENANT_ID="..." \
         REDIRECT_URI="https://exo-tools.azurewebsites.net/callback" \
+        ACCESS_GROUP_ID="..." \
         EXO_APP_ID="..." \
         EXO_ORGANIZATION="yourtenant.onmicrosoft.com" \
         EXO_CERT_PATH="/home/site/wwwroot/certs/exo.pfx" \
@@ -298,7 +311,7 @@ curl -X PUT \
 ### Option C – Local Development
 
 ```bash
-# Requires Node.js 22+ and PowerShell Core (pwsh) on PATH
+# Requires Node.js 22+ and PowerShell 7.6+ (pwsh) on PATH
 
 npm install
 
@@ -335,7 +348,7 @@ NODE_ENV=development node app.js
 |---|---|---|
 | **Send As** | O(1) – single EXO query | Fast; uses `Get-RecipientPermission -Trustee` |
 | **Full Access** | O(n mailboxes) | Iterates every mailbox; slow on large tenants |
-| **Send on Behalf** | O(n mailboxes) | Iterates every mailbox to check `GrantSendOnBehalfTo` |
+| **Send on Behalf** | O(n mailboxes) | Reads `GrantSendOnBehalfTo` of every mailbox; one extra query for each delegate that is not a mailbox |
 
 For tenants with **> 500 mailboxes**, the check typically takes **5–15 minutes**.  
 Increase `PS_TIMEOUT` (default 600 s) if you see timeouts.
@@ -347,9 +360,11 @@ Increase `PS_TIMEOUT` (default 600 s) if you see timeouts.
 - All traffic should be served over HTTPS (Azure App Service enforces this).
 - The EXO certificate private key (PFX) never leaves the server.
 - The `userPrincipalName` input is validated against a strict regex before being passed to PowerShell.
-- Sessions are signed (HMAC) and marked `HttpOnly` + `SameSite=Lax`.
-- Set `SESSION_COOKIE_SECURE=True` (the default when `NODE_ENV=production`) to enforce HTTPS-only cookies.
-- Restrict app access to authorised administrators via `ACCESS_GROUP_ID`.
+- Sessions are signed (HMAC) and marked `HttpOnly` + `SameSite=Lax`, and HTTPS-only when `REDIRECT_URI` starts with `https://`.
+- Restrict app access to authorised administrators via `ACCESS_GROUP_ID`. If it is empty, **every user in the tenant** can use the app.
+- Group membership is re-checked while a session is in use, so removing someone from the group takes effect within 5 minutes.
+- If you run the container behind a reverse proxy, the proxy must send `X-Forwarded-Proto: https` (nginx: `proxy_set_header X-Forwarded-Proto $scheme;`) and `X-Forwarded-For`. Do not expose port 5000 to clients directly.
+- `.dockerignore` keeps `.env` and `certs/` out of the image. Images built locally before it was added contain both: do not share them, and replace the credentials if you already did.
 
 ---
 
@@ -357,9 +372,11 @@ Increase `PS_TIMEOUT` (default 600 s) if you see timeouts.
 
 | Symptom | Likely cause | Fix |
 |---|---|---|
-| "PowerShell not found" | `pwsh` not on PATH | Install PowerShell Core or set `PWSH_PATH` |
+| "PowerShell not found" | `pwsh` not on PATH | Install PowerShell 7.6+ or set `PWSH_PATH` |
 | "Failed to connect to Exchange Online" | Wrong cert / app ID | Check `EXO_APP_ID`, `EXO_CERT_PATH`, `EXO_ORGANIZATION` |
 | "Access denied. Your account is not in the required group." | User not in `ACCESS_GROUP_ID` group | Add user to the group or clear `ACCESS_GROUP_ID` |
+| "Session expired or state mismatch" on every sign-in | The proxy does not send `X-Forwarded-Proto: https`, so the HTTPS-only cookie is not set | Configure the header in the proxy; check `TRUST_PROXY_HOPS` |
+| "These results are incomplete" | Some Exchange lookups failed (throttling, missing role) | Read the message next to it; check the roles of the EXO app |
 | "Could not acquire token" | Wrong `CLIENT_ID` / `CLIENT_SECRET` | Verify the app registration values |
 | Timeout after 10 minutes | Very large tenant | Increase `PS_TIMEOUT`; consider off-hours scheduling |
 | No users found in People Picker | Missing admin consent | Grant admin consent for `User.ReadBasic.All` |

@@ -42,7 +42,8 @@
         Mailbox Permission Search
       </h2>
       <p class="fui-card-desc mb-4">
-        Select a user to see all mailboxes they have delegated access to in Exchange Online.
+        Select a user to see the mailboxes they have been given direct access to in Exchange Online.
+        Access through membership of a group is not included.
       </p>
 
       <!-- People Picker row: CSS flex so it works without Bootstrap grid -->
@@ -140,6 +141,12 @@
         </div>
       </div>
 
+      <!-- Shown when some lookups failed -->
+      <div id="warningBar" class="alert alert-warning d-flex align-items-start gap-2 m-3 d-none" role="alert">
+        <i class="bi bi-exclamation-triangle-fill flex-shrink-0 mt-1" style="font-size:16px;" aria-hidden="true"></i>
+        <span><strong>These results are incomplete.</strong> <span id="warningText"></span></span>
+      </div>
+
       <!-- Summary metrics -->
       <div id="summaryStrip" class="fui-metrics"></div>
 
@@ -180,10 +187,8 @@
       <!-- Empty state: no permissions -->
       <div id="emptyState" class="fui-empty d-none">
         <i class="bi bi-shield-check fui-empty-icon" aria-hidden="true"></i>
-        <p class="fui-empty-title">No Permissions Found</p>
-        <p class="fui-card-desc" style="text-align:center;max-width:340px;">
-          This user has no delegated access to any other mailboxes in the tenant.
-        </p>
+        <p id="emptyTitle" class="fui-empty-title"></p>
+        <p id="emptyText" class="fui-card-desc" style="text-align:center;max-width:340px;"></p>
       </div>
 
       <!-- Empty state: filter has no matches -->

@@ -1,0 +1,11 @@
+# Allow-list: only what the app needs at runtime gets into the image (COPY . .), so that
+# .env files, certificates and the git history can never end up in it.
+*
+!app.js
+!config.js
+!package.json
+!package-lock.json
+!startup.sh
+!scripts/
+!static/
+!views/
