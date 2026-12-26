@@ -24,8 +24,8 @@ const tick = (ms = 20) => new Promise((resolve) => setTimeout(resolve, ms));
  */
 async function dashboard({ start = () => json({ jobId: "job" }, 202), poll, search } = {}) {
   const html = await ejs.renderFile(path.join(root, "views/dashboard.ejs"), { title: "t", user: { name: "Admin" } });
-  const { window } = new JSDOM(html.replace(/<script[\s\S]*?<\/script>|<link[^>]*>/g, ""), {
-    runScripts: "outside-only",
+  const { window } = new JSDOM(html, {
+    runScripts: "outside-only", // the page's own <script> tags are neither loaded nor run
     url: "http://localhost/",
   });
   const cancelled = [];
