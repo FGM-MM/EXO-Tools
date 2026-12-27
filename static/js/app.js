@@ -9,7 +9,11 @@
 // State
 // ---------------------------------------------------------------------------
 let selectedUser   = null;   // { id, displayName, upn }
+let checkedUser    = null;   // the user the displayed results belong to
 let allPermissions = [];     // raw results from the API
+let allWarnings    = [];     // lookups that failed, i.e. why the results are incomplete
+let currentCheck   = 0;      // number of the latest check; older ones are discarded
+let runningJobId   = null;   // server job of the latest check while it runs
 let activeType     = "all";  // current permission-type filter
 let activeText     = "";     // current text filter
 
@@ -47,9 +51,14 @@ function initPeoplePicker() {
       try {
         const res  = await fetch(`/api/search-users?q=${encodeURIComponent(q)}`);
         const data = await res.json();
+        if (!res.ok) {
+          // Do not report a failed search as "no users found".
+          renderDropdownMessage(data.error || "User search failed. Please try again.");
+          return;
+        }
         renderDropdown(data.users || []);
       } catch {
-        hideDropdown();
+        renderDropdownMessage("User search failed. Please try again.");
       } finally {
         spinner.classList.add("d-none");
       }
@@ -81,17 +90,22 @@ function initPeoplePicker() {
   });
 }
 
+function renderDropdownMessage(message) {
+  const dropdown = document.getElementById("searchDropdown");
+  dropdown.innerHTML = `
+    <li>
+      <div class="ac-item text-muted py-3 justify-content-center">
+        <i class="bi bi-search me-2"></i>${escHtml(message)}
+      </div>
+    </li>`;
+  dropdown.classList.remove("d-none");
+}
+
 function renderDropdown(users) {
   const dropdown = document.getElementById("searchDropdown");
 
   if (!users.length) {
-    dropdown.innerHTML = `
-      <li>
-        <div class="ac-item text-muted py-3 justify-content-center">
-          <i class="bi bi-search me-2"></i>No users found
-        </div>
-      </li>`;
-    dropdown.classList.remove("d-none");
+    renderDropdownMessage("No users found");
     return;
   }
 
@@ -167,6 +181,12 @@ function initPermissionCheck() {
 async function runPermissionCheck() {
   if (!selectedUser) return;
 
+  // The selection can change while the check runs. Remember who it is for, and stop as
+  // soon as resetResults() or another check has superseded it.
+  const user = selectedUser;
+  const check = ++currentCheck;
+  const superseded = () => check !== currentCheck;
+
   showLoading();
 
   // Step 1: start the job – returns immediately with a jobId (HTTP 202).
@@ -175,17 +195,23 @@ async function runPermissionCheck() {
     const res  = await fetch("/api/get-permissions", {
       method:  "POST",
       headers: { "Content-Type": "application/json" },
-      body:    JSON.stringify({ userPrincipalName: selectedUser.upn }),
+      body:    JSON.stringify({ userPrincipalName: user.upn }),
     });
     const data = await res.json();
+    if (superseded()) {
+      // Clicking "Check" again reuses the job, so cancel it only if the user has changed.
+      if (data.jobId && selectedUser !== user) cancelJob(data.jobId);
+      return;
+    }
 
     if (!res.ok || data.error) {
       showError(data.error || "Failed to start permission check. Please try again.");
       return;
     }
 
-    jobId = data.jobId;
+    jobId = runningJobId = data.jobId;
   } catch {
+    if (superseded()) return;
     showError("A network error occurred. Please try again.");
     return;
   }
@@ -195,18 +221,28 @@ async function runPermissionCheck() {
   const maxPolls = 300;
   for (let i = 0; i < maxPolls; i++) {
     await new Promise((resolve) => setTimeout(resolve, 3000));
+    if (superseded()) return;
 
     try {
       const res  = await fetch(`/api/get-permissions/${encodeURIComponent(jobId)}`);
       const data = await res.json();
+      if (superseded()) return;
 
       if (data.status === "done") {
+        runningJobId   = null;
+        checkedUser    = user;
         allPermissions = data.permissions || [];
+        allWarnings    = data.warnings || [];
         showResults();
         return;
       }
 
+      // Rate limited (several admins can share one IP address) or access could not be
+      // verified right now: the check itself is still running, so keep polling.
+      if (res.status === 429 || res.status === 503) continue;
+
       if (data.status === "error" || !res.ok) {
+        runningJobId = null;
         showError(data.error || "Permission check failed. Please try again.");
         return;
       }
@@ -214,12 +250,21 @@ async function runPermissionCheck() {
       // status === "pending" → update elapsed time and keep polling
       updateLoadingElapsed(i);
     } catch {
+      if (superseded()) return;
       showError("A network error occurred. Please try again.");
       return;
     }
   }
 
   showError("The permission check is taking unusually long. Please try again later.");
+}
+
+/** Stop a check on the server that nobody waits for any more; it occupies a slot. */
+function cancelJob(jobId) {
+  fetch(`/api/get-permissions/${encodeURIComponent(jobId)}`, {
+    method:  "DELETE",
+    headers: { "Content-Type": "application/json" },
+  }).catch(() => {}); // best effort – the job also ends by itself
 }
 
 function updateLoadingElapsed(pollIndex) {
@@ -280,6 +325,11 @@ function showError(msg) {
 }
 
 function resetResults() {
+  currentCheck++; // discard a check that is still running
+  if (runningJobId) cancelJob(runningJobId);
+  runningJobId = null;
+  checkedUser = null;
+  allWarnings = [];
   document.getElementById("loadingCard").classList.add("d-none");
   document.getElementById("errorAlert").classList.add("d-none");
   document.getElementById("resultsCard").classList.add("d-none");
@@ -291,7 +341,9 @@ function showResults() {
   document.getElementById("errorAlert").classList.add("d-none");
   document.getElementById("resultsCard").classList.remove("d-none");
 
-  document.getElementById("resultUserName").textContent = selectedUser.displayName;
+  document.getElementById("resultUserName").textContent = checkedUser.displayName;
+  document.getElementById("warningText").textContent = allWarnings.join(" ");
+  document.getElementById("warningBar").classList.toggle("d-none", allWarnings.length === 0);
   document.getElementById("totalBadge").textContent =
     `${allPermissions.length} permission${allPermissions.length !== 1 ? "s" : ""}`;
 
@@ -376,6 +428,12 @@ function renderTable() {
 
   if (allPermissions.length === 0) {
     tableContainer.classList.add("d-none");
+    // An incomplete check must not claim that there are no permissions.
+    document.getElementById("emptyTitle").textContent =
+      allWarnings.length ? "Check Incomplete" : "No Permissions Found";
+    document.getElementById("emptyText").textContent = allWarnings.length
+      ? "No permissions were found, but some lookups failed. This user may still have access."
+      : "This user has no directly assigned access to any other mailbox. Access through groups is not checked.";
     emptyState.classList.remove("d-none");
     tbody.innerHTML = "";
     return;
@@ -415,14 +473,14 @@ function initExport() {
     const csvRows = [
       headers.join(","),
       ...allPermissions.map((p) =>
-        headers.map((h) => `"${(p[h] || "").replace(/"/g, '""')}"`).join(",")
+        headers.map((h) => csvCell(p[h])).join(",")
       ),
     ];
     const blob = new Blob([csvRows.join("\r\n")], { type: "text/csv;charset=utf-8;" });
     const url  = URL.createObjectURL(blob);
     const link = document.createElement("a");
     link.href     = url;
-    link.download = `mailbox-permissions-${selectedUser?.upn || "export"}-${new Date().toISOString().slice(0, 10)}.csv`;
+    link.download = `mailbox-permissions-${checkedUser?.upn || "export"}-${new Date().toISOString().slice(0, 10)}${allWarnings.length ? "-INCOMPLETE" : ""}.csv`;
     link.click();
     URL.revokeObjectURL(url);
   });
@@ -431,6 +489,16 @@ function initExport() {
 // ---------------------------------------------------------------------------
 // Utility
 // ---------------------------------------------------------------------------
+/**
+ * Quote a CSV cell. Values that a spreadsheet would run as a formula get a leading
+ * apostrophe, because mailbox names can be chosen by users.
+ */
+function csvCell(value) {
+  let text = String(value ?? "");
+  if (/^\s*[=+\-@]/.test(text)) text = `'${text}`;
+  return `"${text.replace(/"/g, '""')}"`;
+}
+
 function escHtml(str) {
   return String(str ?? "")
     .replace(/&/g, "&amp;")

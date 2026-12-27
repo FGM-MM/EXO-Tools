@@ -109,19 +109,14 @@ test("safeRedirectUrl rejects absolute and protocol-relative URLs", () => {
   assert.equal(appModule.safeRedirectUrl("//evil.example"), "/");
 });
 
-test("parsePsJson parses a trailing JSON array from mixed stdout", () => {
-  const parsed = appModule.parsePsJson("Started\nMore logs\n[{\"MailboxUPN\":\"user@example.com\"}]");
+test("parsePsJson reads the last line and ignores progress messages", () => {
+  const result = { permissions: [{ MailboxDisplayName: "Sales [EMEA] {x}" }], warnings: ["w"] };
 
-  assert.deepEqual(parsed, [{ MailboxUPN: "user@example.com" }]);
+  assert.deepEqual(appModule.parsePsJson(`Started [1]\n{x}\n${JSON.stringify(result)}\r\n\n`), result);
 });
 
-test("parsePsJson wraps a trailing JSON object in an array", () => {
-  const parsed = appModule.parsePsJson("noise\n{\"MailboxUPN\":\"user@example.com\"}");
-
-  assert.deepEqual(parsed, [{ MailboxUPN: "user@example.com" }]);
-});
-
-test("parsePsJson returns an empty array for invalid output", () => {
-  assert.deepEqual(appModule.parsePsJson("noise\n{not-json}"), []);
-  assert.deepEqual(appModule.parsePsJson(""), []);
+test("parsePsJson returns null for anything that is not a complete result", () => {
+  for (const output of ["", undefined, "noise\n{not-json}", "[]", "null", '{"permissions":[]}', '{"permissions":{},"warnings":[]}']) {
+    assert.equal(appModule.parsePsJson(output), null);
+  }
 });

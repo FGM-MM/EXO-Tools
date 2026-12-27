@@ -1,0 +1,13 @@
+# Accepted findings of the image scan in release.yml. Each entry expires, so that it gets checked again.
+vulnerabilities:
+  # Denial of service in .NET libraries that Microsoft ships inside ExchangeOnlineManagement 3.11.1.
+  # Only a newer module fixes them. The module reads data from Microsoft's servers only, and a
+  # crash would end a single permission check.
+  - id: CVE-2026-128145
+    paths:
+      - "usr/local/share/powershell/Modules/ExchangeOnlineManagement/**"
+    expired_at: 2027-04-01
+  - id: CVE-2026-136570
+    paths:
+      - "usr/local/share/powershell/Modules/ExchangeOnlineManagement/**"
+    expired_at: 2027-04-01

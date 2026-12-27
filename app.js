@@ -43,8 +43,37 @@ const app = express();
 app.set("view engine", "ejs");
 app.set("views", path.join(__dirname, "views"));
 
-// Trust the first proxy (for Azure App Service / reverse proxy setups)
-app.set("trust proxy", 1);
+app.disable("x-powered-by");
+
+// Trust X-Forwarded-* only from the configured number of reverse proxies.
+app.set("trust proxy", config.TRUST_PROXY_HOPS);
+
+// Security headers. Framing is forbidden because a framed page on another site gets no
+// session cookie and could otherwise be used to attack a signed-in admin. The CDN is
+// limited to the exact packages in use, since it serves any npm package.
+const CDN = "https://cdn.jsdelivr.net/npm";
+const CONTENT_SECURITY_POLICY = [
+  "default-src 'self'",
+  `script-src 'self' ${CDN}/bootstrap@5.3.2/`,
+  `style-src 'self' ${CDN}/bootstrap@5.3.2/ ${CDN}/bootstrap-icons@1.11.3/`,
+  "style-src-attr 'unsafe-inline'", // the templates use style="" attributes
+  `font-src 'self' ${CDN}/bootstrap-icons@1.11.3/`,
+  "img-src 'self' data:",
+  "object-src 'none'",
+  "base-uri 'none'",
+  "form-action 'self'",
+  "frame-ancestors 'none'",
+].join("; ");
+
+app.use((_req, res, next) => {
+  res.set({
+    "Content-Security-Policy": CONTENT_SECURITY_POLICY,
+    "X-Frame-Options": "DENY",
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "same-origin",
+  });
+  next();
+});
 
 // Parse JSON request bodies
 app.use(express.json());
@@ -72,12 +101,27 @@ app.use("/api", (req, res, next) => {
 // ---------------------------------------------------------------------------
 
 /**
+ * Make the session directory (login state and refresh tokens) private to this user.
+ * On a mounted volume that belongs to another account this can fail; that is only a
+ * warning for the configured directory. The fallback in the shared /tmp must be ours.
+ */
+function restrictToOwner(dir, preferred) {
+  try {
+    fs.chmodSync(dir, 0o700);
+  } catch (err) {
+    if (dir !== preferred) throw err;
+    logger.warn(`Could not restrict permissions of ${dir}: ${err.message}`);
+  }
+}
+
+/**
  * Return the first writable candidate directory, creating it if needed.
  */
 function findSessionDir(preferred) {
   for (const candidate of [preferred, "/tmp/exo_session"]) {
     try {
-      fs.mkdirSync(candidate, { recursive: true });
+      fs.mkdirSync(candidate, { recursive: true, mode: 0o700 });
+      restrictToOwner(candidate, preferred);
       const probe = path.join(candidate, ".write_probe");
       fs.writeFileSync(probe, "");
       fs.unlinkSync(probe);
@@ -122,7 +166,7 @@ app.use(
 // ---------------------------------------------------------------------------
 
 // Azure App Service (and some reverse proxies) include the client port in the
-// X-Forwarded-For header (e.g. "91.37.41.151:59928").  With trust proxy: 1,
+// X-Forwarded-For header (e.g. "91.37.41.151:59928").  With trust proxy,
 // Express propagates that raw string as req.ip, which express-rate-limit
 // rejects as an invalid IP address.  This helper strips the port so every
 // rate-limiter can hand a plain IP address to express-rate-limit's IPv6-safe
@@ -174,10 +218,18 @@ const permissionsLimiter = rateLimit({
 
 /**
  * In-memory map of jobId → job object.
- * Each job: { status, upn, oid, startedAt, result, error }
+ * Each job: { status, upn, oid, startedAt, result, error, child }
  * status: "pending" | "done" | "error"
  */
 const jobs = new Map();
+
+/** Environment for the PowerShell process, without the web app's own secrets. */
+function powershellEnv() {
+  const env = { ...process.env, EXO_CERT_PASSWORD: config.EXO_CERT_PASSWORD };
+  delete env.CLIENT_SECRET;
+  delete env.SECRET_KEY;
+  return env;
+}
 
 // Purge completed/failed jobs older than 1 hour to prevent unbounded growth.
 // Only removes non-pending jobs so active long-running checks are never evicted
@@ -306,6 +358,12 @@ function createCachePlugin(oid) {
   return { beforeCacheAccess, afterCacheAccess };
 }
 
+const SESSION_EXPIRED = "Your session has expired. Please sign in again.";
+
+/**
+ * Get a Graph token for the signed-in user. Returns null when the user has to sign in
+ * again; throws on temporary problems such as a network failure.
+ */
 async function getTokenFromCache(req) {
   const oid = req.session.user && req.session.user.oid;
   if (!oid) return null;
@@ -323,7 +381,10 @@ async function getTokenFromCache(req) {
       return result;
     } catch (err) {
       logger.warn(`Token refresh failed: ${err.message}`);
-      return null;
+      if (err instanceof msal.InteractionRequiredAuthError || err.errorCode === "invalid_grant") {
+        return null;
+      }
+      throw err;
     }
   }
   return null;
@@ -368,6 +429,10 @@ async function checkGroupMembership(accessToken) {
 
 function loginRequired(req, res, next) {
   if (!req.session.user) {
+    // API callers need a status they can act on, not an HTML login page.
+    if (/^\/api(\/|$)/i.test(req.path)) {
+      return res.status(401).json({ error: SESSION_EXPIRED });
+    }
     // Only preserve same-origin relative paths as the post-login destination.
     // Reject absolute URLs and protocol-relative URLs (//) to prevent open
     // redirect abuse after a successful OAuth callback.
@@ -378,6 +443,72 @@ function loginRequired(req, res, next) {
   next();
 }
 
+// How long a successful access check stays valid. Someone who is removed from the access
+// group or disabled in Entra ID loses access after this time at the latest.
+const ACCESS_RECHECK_MS = 5 * 60 * 1000;
+
+/** oid → time of the last successful access check. */
+const accessVerifiedAt = new Map();
+
+/** Sign the user out here, so that the next page load leads to the login page. */
+function endSession(req) {
+  const { oid } = req.session.user;
+  accessVerifiedAt.delete(oid);
+  deleteMsalCache(oid);
+  return new Promise((resolve) => req.session.destroy(resolve));
+}
+
+/** Get a Graph token, or send the error response and return null. */
+async function requireToken(req, res) {
+  let tokenResult;
+  try {
+    tokenResult = await getTokenFromCache(req);
+  } catch {
+    res.status(503).json({ error: "Could not verify your access. Please try again later." });
+    return null;
+  }
+  if (!tokenResult) {
+    await endSession(req);
+    res.status(401).json({ error: SESSION_EXPIRED });
+  }
+  return tokenResult;
+}
+
+/**
+ * Confirm that a signed-in user may still use the app. The permission report runs with
+ * the app's own certificate, so without this check a session would keep working after the
+ * user's access was withdrawn. Use after loginRequired.
+ */
+async function accessRequired(req, res, next) {
+  const { oid } = req.session.user;
+  if (Date.now() - (accessVerifiedAt.get(oid) ?? -Infinity) < ACCESS_RECHECK_MS) {
+    return next();
+  }
+
+  // Refreshing the token fails for disabled accounts and revoked sessions.
+  const tokenResult = await requireToken(req, res);
+  if (!tokenResult) return;
+
+  let isMember;
+  try {
+    isMember = await checkGroupMembership(tokenResult.accessToken);
+  } catch {
+    return res
+      .status(503)
+      .json({ error: "Could not verify group membership. Please try again later." });
+  }
+  if (!isMember) {
+    await endSession(req);
+    return res
+      .status(403)
+      .json({ error: "Access denied. Your account is not in the required group." });
+  }
+
+  accessVerifiedAt.set(oid, Date.now());
+  req.tokenResult = tokenResult;
+  next();
+}
+
 // ---------------------------------------------------------------------------
 // Redirect safety helper
 // ---------------------------------------------------------------------------
@@ -385,8 +516,8 @@ function loginRequired(req, res, next) {
 /**
  * Validate a post-login redirect URL.
  *
- * Only same-origin relative paths are permitted (must start with '/' but NOT
- * with '//' which browsers treat as protocol-relative, i.e. absolute URLs).
+ * Only same-origin relative paths are permitted. The URL is resolved the way a browser
+ * does it, because browsers also treat "/\host" and "/<tab>/host" as absolute URLs.
  * Everything else – absolute URLs, protocol-relative URLs, or empty strings –
  * falls back to '/' to prevent open redirect attacks (CWE-601).
  *
@@ -394,8 +525,13 @@ function loginRequired(req, res, next) {
  * @returns {string}              A safe, same-origin relative path.
  */
 function safeRedirectUrl(url) {
-  if (typeof url === "string" && url.startsWith("/") && !url.startsWith("//")) {
-    return url;
+  const base = "http://app.invalid";
+  if (typeof url === "string" && url.startsWith("/") && URL.canParse(url, base)) {
+    const parsed = new URL(url, base);
+    // Normalising can itself produce a leading "//" (e.g. from "/.//host").
+    if (parsed.origin === base && !parsed.pathname.startsWith("//")) {
+      return parsed.pathname + parsed.search + parsed.hash;
+    }
   }
   return "/";
 }
@@ -474,6 +610,13 @@ app.get("/login", authLimiter, async (req, res) => {
   }
 
   logger.info("Login page requested – generating auth URL");
+  if (config.SESSION_COOKIE_SECURE && !req.secure) {
+    logger.warn(
+      "Sign-in will fail: the session cookie is HTTPS-only, but this request does not look like " +
+        "HTTPS. The reverse proxy must send 'X-Forwarded-Proto: https' and TRUST_PROXY_HOPS must " +
+        "match the number of proxies."
+    );
+  }
 
   let error = null;
   const authUrl = await buildAuthUrl(req);
@@ -488,8 +631,11 @@ app.get("/login", authLimiter, async (req, res) => {
 app.get("/callback", authLimiter, async (req, res) => {
   logger.info("Auth callback received");
 
-  // CSRF guard
-  if (req.query.state !== req.session.state) {
+  // CSRF guard. The state is single-use, and a missing state never matches: without a
+  // session both values would be undefined.
+  const expectedState = req.session.state;
+  delete req.session.state;
+  if (typeof expectedState !== "string" || req.query.state !== expectedState) {
     logger.warn("State mismatch in auth callback – possible CSRF or expired session");
     const authUrl = await buildAuthUrl(req);
     return res
@@ -503,7 +649,8 @@ app.get("/callback", authLimiter, async (req, res) => {
 
   if (req.query.error) {
     const desc = req.query.error_description || "Unknown error";
-    logger.warn(`Azure AD returned an error: ${req.query.error} – ${desc}`);
+    // JSON.stringify keeps line breaks in these values from forging log entries.
+    logger.warn(`Azure AD returned an error: ${JSON.stringify([req.query.error, desc])}`);
     const authUrl = await buildAuthUrl(req);
     return res
       .status(400)
@@ -583,6 +730,15 @@ app.get("/callback", authLimiter, async (req, res) => {
   const userOid = account.localAccountId;
   logger.info(`User authenticated: ${account.username || userOid}`);
 
+  // Use safeRedirectUrl to prevent open redirect attacks (CWE-601).
+  const nextUrl = safeRedirectUrl(req.session.next);
+
+  // Issue a new session ID at login so that an ID planted beforehand is worthless
+  // (session fixation).
+  await new Promise((resolve, reject) => {
+    req.session.regenerate((err) => (err ? reject(err) : resolve()));
+  });
+
   req.session.user = {
     name: account.name || "",
     preferred_username: account.username || "",
@@ -593,12 +749,14 @@ app.get("/callback", authLimiter, async (req, res) => {
 
   // Persist the MSAL token cache to the filesystem (not the session).
   saveMsalCache(userOid, cca.getTokenCache().serialize());
+  accessVerifiedAt.set(userOid, Date.now());
 
-  // Use safeRedirectUrl to prevent open redirect attacks (CWE-601).
-  // Only same-origin relative paths (starting with '/' but not '//') are
-  // honoured; anything else falls back to '/'.
-  const nextUrl = safeRedirectUrl(req.session.next);
-  delete req.session.next;
+  // Store the session before redirecting. Otherwise the browser can follow the redirect
+  // before the file is written, and ends up on the login page again.
+  await new Promise((resolve, reject) => {
+    req.session.save((err) => (err ? reject(err) : resolve()));
+  });
+
   logger.info(`Redirecting authenticated user to: ${nextUrl}`);
   res.redirect(nextUrl);
 });
@@ -608,6 +766,7 @@ app.get("/logout", (req, res) => {
   const oid = req.session.user && req.session.user.oid;
   if (oid) {
     deleteMsalCache(oid);
+    accessVerifiedAt.delete(oid);
   }
 
   req.session.destroy(() => {
@@ -622,18 +781,17 @@ app.get("/logout", (req, res) => {
 // Routes – API
 // ---------------------------------------------------------------------------
 
-app.get("/api/search-users", loginRequired, async (req, res) => {
-  const query = (req.query.q || "").trim();
+app.get("/api/search-users", loginRequired, accessRequired, async (req, res) => {
+  // Quotes and backslashes would end the quoted term and change the search expression.
+  const query = (typeof req.query.q === "string" ? req.query.q : "")
+    .replace(/["\\]/g, " ")
+    .trim();
   if (query.length < 2) {
     return res.json({ users: [] });
   }
 
-  const tokenResult = await getTokenFromCache(req);
-  if (!tokenResult) {
-    return res
-      .status(401)
-      .json({ error: "Authentication session expired. Please refresh the page." });
-  }
+  const tokenResult = req.tokenResult || (await requireToken(req, res));
+  if (!tokenResult) return;
 
   try {
     const resp = await axios.get(`${config.GRAPH_API_BASE}/users`, {
@@ -681,11 +839,14 @@ app.get("/api/search-users", loginRequired, async (req, res) => {
 });
 
 // POST – start a permission-check job (returns immediately with a jobId).
-app.post("/api/get-permissions", permissionsLimiter, loginRequired, (req, res) => {
-  const upn = ((req.body && req.body.userPrincipalName) || "").trim();
+app.post("/api/get-permissions", permissionsLimiter, loginRequired, accessRequired, (req, res) => {
+  const rawUpn = req.body && req.body.userPrincipalName;
+  const upn = typeof rawUpn === "string" ? rawUpn.trim() : "";
 
-  // Input validation – strict UPN format to prevent injection
-  const upnRegex = /^[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}$/;
+  // Input validation – strict UPN format to prevent injection. Entra ID allows
+  // ' . - _ ! # ^ ~ in user names (guests contain #EXT#). The first character must not
+  // be "-", which PowerShell could take for a parameter name.
+  const upnRegex = /^[a-zA-Z0-9._%+'!#^~][a-zA-Z0-9._%+'!#^~\-]*@[a-zA-Z0-9.\-]+\.[a-zA-Z0-9\-]{2,}$/;
   if (!upn || !upnRegex.test(upn)) {
     return res
       .status(400)
@@ -728,25 +889,40 @@ app.post("/api/get-permissions", permissionsLimiter, loginRequired, (req, res) =
     "-Organization",
     config.EXO_ORGANIZATION,
   ];
-  if (config.EXO_CERT_PASSWORD) {
-    args.push("-CertificatePassword", config.EXO_CERT_PASSWORD);
+
+  // Reuse the user's running check for the same mailbox user (e.g. after a page reload)
+  // and limit how many PowerShell processes can run at once.
+  const oid = req.session.user.oid;
+  const running = [...jobs].filter(([, job]) => job.status === "pending");
+  const ownRunning = running.filter(([, job]) => job.oid === oid);
+  const same = ownRunning.find(([, job]) => job.upn.toLowerCase() === upn.toLowerCase());
+  if (same) {
+    return res.status(202).json({ jobId: same[0] });
+  }
+  if (ownRunning.length >= config.MAX_JOBS_PER_USER || running.length >= config.MAX_CONCURRENT_JOBS) {
+    return res.status(429).json({
+      error: "Too many permission checks are already running. Please wait for one to finish.",
+    });
   }
 
   // Create the job record and return its ID immediately so the HTTP connection
   // is not held open while PowerShell runs (avoids 504 Gateway Timeout).
   const jobId = crypto.randomUUID();
-  const oid = req.session.user.oid;
-  jobs.set(jobId, { status: "pending", upn, oid, startedAt: Date.now(), result: null, error: null });
-
   logger.info(`Starting permission check for: ${upn} (jobId=${jobId})`);
 
   const child = execFile(
     config.PWSH_PATH,
     args,
-    { timeout: config.PS_TIMEOUT * 1000, maxBuffer: 50 * 1024 * 1024 },
+    {
+      timeout: config.PS_TIMEOUT * 1000,
+      maxBuffer: 50 * 1024 * 1024,
+      // The PFX password travels in the environment, not on the command line, which any
+      // process on the host can read.
+      env: powershellEnv(),
+    },
     (err, stdout, stderr) => {
       const job = jobs.get(jobId);
-      if (!job) return; // job was already cleaned up
+      if (!job || job.status !== "pending") return; // cleaned up or cancelled
 
       if (err) {
         if (err.killed || err.signal === "SIGTERM") {
@@ -761,7 +937,7 @@ app.post("/api/get-permissions", permissionsLimiter, loginRequired, (req, res) =
           job.status = "error";
           job.error =
             `PowerShell not found at '${config.PWSH_PATH}'. ` +
-            "Please install PowerShell Core and set the PWSH_PATH environment variable.";
+            "Please install PowerShell 7.6 or later and set the PWSH_PATH environment variable.";
           return;
         }
 
@@ -772,15 +948,30 @@ app.post("/api/get-permissions", permissionsLimiter, loginRequired, (req, res) =
         return;
       }
 
-      const output = (stdout || "").trim();
-      const permissions = parsePsJson(output);
+      const parsed = parsePsJson(stdout);
+      if (!parsed) {
+        // Never present unreadable output as "no permissions found".
+        logger.error(`Unreadable PowerShell output (jobId=${jobId}): ${JSON.stringify((stdout || "").slice(-300))}`);
+        job.status = "error";
+        job.error = "The permission check returned a result that could not be read. Please try again.";
+        return;
+      }
+      const { permissions, warnings } = parsed;
+      if (warnings.length) {
+        logger.warn(`Permission check incomplete (jobId=${jobId}): ${JSON.stringify(warnings)}`);
+      }
       logger.info(
         `Permission check complete. Found ${permissions.length} permissions. (jobId=${jobId})`
       );
       job.status = "done";
-      job.result = { permissions, user: upn, count: permissions.length };
+      job.result = { permissions, warnings, user: upn, count: permissions.length };
     }
   );
+  // Registered only now: some spawn errors are thrown above, and a job without a process
+  // would stay "pending" and occupy a slot forever. The callbacks always run later.
+  jobs.set(jobId, {
+    status: "pending", upn, oid, startedAt: Date.now(), result: null, error: null, child,
+  });
 
   // Handle spawn errors (e.g. ENOENT if pwsh not found before the process starts)
   child.on("error", (err) => {
@@ -790,7 +981,7 @@ app.post("/api/get-permissions", permissionsLimiter, loginRequired, (req, res) =
       job.status = "error";
       job.error =
         `PowerShell not found at '${config.PWSH_PATH}'. ` +
-        "Please install PowerShell Core and set the PWSH_PATH environment variable.";
+        "Please install PowerShell 7.6 or later and set the PWSH_PATH environment variable.";
       return;
     }
     logger.error(`Unexpected error during permission check: ${err.message}`);
@@ -800,6 +991,32 @@ app.post("/api/get-permissions", permissionsLimiter, loginRequired, (req, res) =
 
   // Return 202 Accepted with the job ID – the client will poll for results.
   return res.status(202).json({ jobId });
+});
+
+/** Load the job from the URL into req.job, if it exists and belongs to the user. */
+function ownJob(req, res, next) {
+  const job = jobs.get(req.params.jobId);
+  if (!job) {
+    return res.status(404).json({ error: "Job not found or expired." });
+  }
+  // Prevent one user from polling or cancelling another user's job.
+  if (job.oid !== req.session.user.oid) {
+    return res.status(403).json({ error: "Access denied." });
+  }
+  req.job = job;
+  next();
+}
+
+// DELETE – cancel a running job, so that a check nobody waits for frees its slot.
+app.delete("/api/get-permissions/:jobId", loginRequired, ownJob, (req, res) => {
+  const { job } = req;
+  if (job.status === "pending") {
+    job.status = "error";
+    job.error = "The permission check was cancelled.";
+    job.child.kill();
+    logger.info(`Permission check cancelled (jobId=${req.params.jobId})`);
+  }
+  res.status(204).end();
 });
 
 // GET – poll the status of an existing permission-check job.
@@ -812,18 +1029,8 @@ app.get("/api/get-permissions/:jobId", (req, res, next) => {
   }
 
   next();
-}, loginRequired, (req, res) => {
-  const { jobId } = req.params;
-
-  const job = jobs.get(jobId);
-  if (!job) {
-    return res.status(404).json({ error: "Job not found or expired." });
-  }
-
-  // Prevent one user from polling another user's job.
-  if (job.oid !== req.session.user.oid) {
-    return res.status(403).json({ error: "Access denied." });
-  }
+}, loginRequired, accessRequired, ownJob, (req, res) => {
+  const { job } = req;
 
   if (job.status === "pending") {
     return res.json({ status: "pending" });
@@ -836,32 +1043,22 @@ app.get("/api/get-permissions/:jobId", (req, res, next) => {
 });
 
 /**
- * Extract and parse the JSON array/object from PowerShell stdout.
+ * Read the result of Get-MailboxPermissions.ps1: the last non-empty stdout line, a JSON
+ * object { permissions: [...], warnings: [...] }. Earlier lines are progress messages.
+ * Returns null when that line is missing or malformed, which is a failed check and must
+ * not be confused with an empty result.
  */
 function parsePsJson(output) {
-  if (!output) return [];
-
-  // PowerShell may emit log lines before the JSON – find the last JSON block
-  for (const [startChar, endChar] of [
-    ["[", "]"],
-    ["{", "}"],
-  ]) {
-    const start = output.lastIndexOf(startChar);
-    const end = output.lastIndexOf(endChar);
-    if (start !== -1 && end > start) {
-      try {
-        const parsed = JSON.parse(output.substring(start, end + 1));
-        return Array.isArray(parsed) ? parsed : [parsed];
-      } catch {
-        // Continue to next pattern
-      }
+  const lastLine = (output || "").trimEnd().split("\n").pop();
+  try {
+    const { permissions, warnings } = JSON.parse(lastLine);
+    if (Array.isArray(permissions) && Array.isArray(warnings)) {
+      return { permissions, warnings };
     }
+  } catch {
+    // Not JSON (or JSON null) – handled below.
   }
-
-  logger.warn(
-    `Could not parse PowerShell output as JSON: ${output.substring(0, 300)}`
-  );
-  return [];
+  return null;
 }
 
 // ---------------------------------------------------------------------------
@@ -876,6 +1073,17 @@ app.get("/health", (_req, res) => {
     commit: buildMetadata.commit,
     buildTime: buildMetadata.buildTime,
   });
+});
+
+// ---------------------------------------------------------------------------
+// Error handler – never send stack traces, whatever NODE_ENV is set to
+// ---------------------------------------------------------------------------
+
+app.use((err, req, res, next) => {
+  const status = err.status >= 400 && err.status < 500 ? err.status : 500;
+  if (status === 500) logger.error(`Unhandled error: ${err.stack || err}`);
+  if (res.headersSent) return next(err);
+  res.status(status).json({ error: status === 500 ? "Internal server error" : "Bad request" });
 });
 
 // ---------------------------------------------------------------------------
@@ -911,8 +1119,26 @@ function startServer() {
   });
 }
 
+/**
+ * Stop cleanly on SIGTERM (Docker, Nomad, App Service). In a container Node runs as PID 1,
+ * where the signal does nothing without a handler, so every stop would wait for the kill
+ * timeout. Running checks are stopped too: their results exist only in this process.
+ */
+function stopOnSignal(server) {
+  for (const signal of ["SIGTERM", "SIGINT"]) {
+    process.once(signal, () => {
+      logger.info(`${signal} received, shutting down`);
+      for (const job of jobs.values()) {
+        if (job.status === "pending") job.child.kill();
+      }
+      server.close(() => process.exit(0));
+      setTimeout(() => process.exit(0), 5000).unref(); // connections that stay open
+    });
+  }
+}
+
 if (require.main === module) {
-  startServer();
+  stopOnSignal(startServer());
 }
 
 module.exports = app;
