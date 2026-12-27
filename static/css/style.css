@@ -713,7 +713,8 @@ a:hover { color: var(--fui-brand-hover); text-decoration: underline; }
   padding: 0;
   cursor: pointer;
   color: var(--fui-fg-3);
-  display: flex;
+  display: inline-flex;   /* next to the tag, not below it */
+  vertical-align: middle;
   align-items: center;
   transition: color var(--fui-dur-fast) var(--fui-ease);
   font-size: 14px;
